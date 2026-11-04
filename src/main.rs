@@ -1095,7 +1095,7 @@ fn format_duration(seconds: u64) -> (f64, &'static str) {
 
 fn add_entry_to_history(winning_entry: &mut Entry, losing_entry: &Entry, reason: &str) {
     let history_field = winning_entry.fields.entry("MergeHistory".to_string()).or_insert_with(|| keepass::db::Value::Unprotected(String::new()));
-    if let keepass::db::Value::Unprotected(ref mut hist_str) = history_field {
+    if let keepass::db::Value::Unprotected(hist_str) = history_field {
         if !hist_str.is_empty() {
             hist_str.push('\n');
         }

@@ -66,8 +66,8 @@ fn repair_group(group: &mut keepass::db::Group) {
 
     for child in &mut group.children {
         match child {
-            keepass::db::Node::Group(ref mut g) => repair_group(g),
-            keepass::db::Node::Entry(ref mut e) => repair_entry(e),
+            keepass::db::Node::Group(g) => repair_group(g),
+            keepass::db::Node::Entry(e) => repair_entry(e),
         }
     }
 }

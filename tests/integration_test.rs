@@ -7,13 +7,38 @@ use std::fs::File;
 use std::path::Path;
 use chrono::{DateTime, Utc};
 
+/// Run the keepass-merge binary directly (avoids `cargo run` which breaks in sandboxed nix builds)
+fn run_keepass_merge(args: &[&str]) -> std::process::Output {
+    let bin_path = std::env::var("CARGO_BIN_EXE_keepass-merge")
+        .unwrap_or_else(|_| "target/debug/keepass-merge".to_string());
+    Command::new(bin_path)
+        .args(args)
+        .output()
+        .expect("Failed to execute keepass-merge")
+}
+
+/// Run the keepass-merge binary with piped stdin (for password-via-stdin tests)
+fn run_keepass_merge_with_stdin(args: &[&str], stdin_input: &[u8]) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let bin_path = std::env::var("CARGO_BIN_EXE_keepass-merge")
+        .unwrap_or_else(|_| "target/debug/keepass-merge".to_string());
+    let mut child = Command::new(bin_path)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn keepass-merge");
+    if let Some(ref mut stdin) = child.stdin {
+        stdin.write_all(stdin_input).expect("Failed to write to stdin");
+    }
+    child.wait_with_output().expect("Failed to wait for keepass-merge")
+}
+
 /// Test basic functionality of the keepass-merge tool
 #[test]
 fn test_help_output() {
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--help"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--help"]);
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -25,10 +50,7 @@ fn test_help_output() {
 #[test]
 fn test_threshold_parsing() {
     // Test the parse_threshold function indirectly through the CLI
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--threshold", "1h", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--threshold", "1h", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"]);
 
     // Should fail because files don't exist, but should parse threshold successfully
     // The exact behavior depends on how the CLI handles missing files
@@ -40,10 +62,7 @@ fn test_threshold_parsing() {
 /// Test that the tool requires proper arguments
 #[test]
 fn test_requires_arguments() {
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&[]);
 
     // Should show help or error about missing arguments
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -53,10 +72,7 @@ fn test_requires_arguments() {
 /// Test verbose flag parsing
 #[test]
 fn test_verbose_flags() {
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "-v", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["-v", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"]);
 
     // Should handle verbose flag without crashing
     // The exact output depends on file existence, but should not crash on flag parsing
@@ -66,10 +82,7 @@ fn test_verbose_flags() {
 /// Test debug logging with -vv flag
 #[test]
 fn test_debug_logging() {
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "-vv", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["-vv", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"]);
 
     // Should handle debug flag without crashing
     assert!(output.status.code().is_some());
@@ -78,10 +91,7 @@ fn test_debug_logging() {
 /// Test that invalid threshold formats are rejected
 #[test]
 fn test_invalid_threshold() {
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--password", "test", "--threshold", "invalid", "--dry-run", "dummy1.kdbx", "dummy2.kdbx"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--password", "test", "--threshold", "invalid", "--dry-run", "dummy1.kdbx", "dummy2.kdbx"]);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Invalid threshold format"));
@@ -90,7 +100,6 @@ fn test_invalid_threshold() {
 /// Test threshold behavior with different values in non-interactive mode
 #[test]
 fn test_threshold_behavior_parametrized() {
-    use std::process::Command;
     use std::fs;
     use std::env;
 
@@ -125,17 +134,11 @@ fn test_threshold_behavior_parametrized() {
         fs::copy(&backup_path, &dest_path).expect("Failed to restore test file from backup");
 
         let output = if threshold_flag == "ignore-threshold" {
-            Command::new("cargo")
-                .args(&["run", "--bin", "keepass-merge", "--", "-s", "-y", "--password", "test", "--source-password", "test",
-                        "--ignore-threshold", &dest_path, &source_path])
-                .output()
-                .expect("Failed to execute command")
+            run_keepass_merge(&["-s", "-y", "--password", "test", "--source-password", "test",
+                    "--ignore-threshold", &dest_path, &source_path])
         } else {
-            Command::new("cargo")
-                .args(&["run", "--bin", "keepass-merge", "--", "-s", "-y", "--password", "test", "--source-password", "test",
-                        "--threshold", threshold_flag, &dest_path, &source_path])
-                .output()
-                .expect("Failed to execute command")
+            run_keepass_merge(&["-s", "-y", "--password", "test", "--source-password", "test",
+                    "--threshold", threshold_flag, &dest_path, &source_path])
         };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -195,11 +198,8 @@ fn test_merge_with_conflicts() {
     fs::copy(&dest_path, &temp_dest).expect("Failed to copy dest file");
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--dry-run", "--yes", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -257,11 +257,8 @@ fn test_verbose_merge_output() {
     fs::copy(&dest_path, &temp_dest).expect("Failed to copy dest file");
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "-v", "--dry-run", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["-v", "--dry-run", "--yes", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -304,11 +301,8 @@ fn test_debug_merge_output() {
     fs::copy(&dest_path, &temp_dest).expect("Failed to copy dest file");
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "-vv", "--dry-run", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["-vv", "--dry-run", "--yes", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -352,11 +346,8 @@ fn test_merge_modifies_database() {
     fs::copy(original_db_path, &temp_db_path).expect("Failed to create temp copy of database");
 
     // First merge: should find and resolve conflicts
-    let first_output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--yes", "--force", "--password", "test", "--source-password", "test",
-                &temp_db_path_str, &conflict_db_path])
-        .output()
-        .expect("Failed to execute first merge");
+    let first_output = run_keepass_merge(&["--yes", "--force", "--password", "test", "--source-password", "test",
+            &temp_db_path_str, &conflict_db_path]);
 
     let first_stdout = String::from_utf8_lossy(&first_output.stdout);
     let first_stderr = String::from_utf8_lossy(&first_output.stderr);
@@ -367,11 +358,8 @@ fn test_merge_modifies_database() {
     assert!(first_output.status.success() || first_stdout.contains("WARNING") || first_stderr.contains("WARNING"));
 
     // Second merge: should not find conflicts since they were already resolved
-    let second_output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", "--password", "test", "--source-password", "test",
-                &temp_db_path_str, &conflict_db_path])
-        .output()
-        .expect("Failed to execute second merge");
+    let second_output = run_keepass_merge(&["--dry-run", "--yes", "--password", "test", "--source-password", "test",
+            &temp_db_path_str, &conflict_db_path]);
 
     let second_stdout = String::from_utf8_lossy(&second_output.stdout);
 
@@ -417,11 +405,8 @@ fn test_merge_multiple_sources_with_duplicates() {
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
     // Run merge with two identical source files
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str, &temp_source_str]) // Same source twice
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--dry-run", "--yes", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str, &temp_source_str]); // Same source twice
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -451,8 +436,6 @@ fn test_merge_multiple_sources_with_duplicates() {
 fn test_stdin_password_consumption() {
     use std::fs;
     use std::env;
-    use std::process::{Command, Stdio};
-    use std::io::Write;
 
     // Get the manifest directory to locate test files
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
@@ -476,20 +459,8 @@ fn test_stdin_password_consumption() {
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
     // Test that password from stdin works and doesn't consume all input
-    let mut child = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", "--password", "-", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("Failed to spawn command");
-
-    // Write password to stdin
-    if let Some(ref mut stdin) = child.stdin {
-        stdin.write_all(b"test\n").expect("Failed to write to stdin");
-    }
-
-    let output = child.wait_with_output().expect("Failed to wait for command");
+    let output = run_keepass_merge_with_stdin(&["--dry-run", "--yes", "--password", "-", "--source-password", "test",
+            &temp_dest_str, &temp_source_str], b"test\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     // Should successfully read password from stdin and process
@@ -530,11 +501,8 @@ fn test_dry_run_fails_with_unresolved_conflicts() {
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
     // Run with dry-run and ignore-threshold to prevent auto-resolution
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", "--ignore-threshold", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--dry-run", "--yes", "--ignore-threshold", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -588,11 +556,8 @@ fn test_force_mode_allows_unresolved_conflicts() {
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
     // Run with force and ignore-threshold to force manual resolution path
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--force", "--ignore-threshold", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--force", "--ignore-threshold", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -644,11 +609,8 @@ fn test_conflict_resolution_strategies() {
         fs::copy(&dest_path, &temp_dest).expect("Failed to copy dest file");
         fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
 
-        let output = Command::new("cargo")
-            .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", flag, "--password", "test", "--source-password", "test",
-                    &temp_dest_str, &temp_source_str])
-            .output()
-            .expect("Failed to execute command");
+        let output = run_keepass_merge(&["--dry-run", "--yes", flag, "--password", "test", "--source-password", "test",
+                &temp_dest_str, &temp_source_str]);
 
         let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -702,11 +664,8 @@ fn test_temp_file_cleanup_on_failure() {
     }
 
     // Run command that detects conflicts (treated as warning, not failure)
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--dry-run", "--ignore-threshold", "--password", "test", "--source-password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--dry-run", "--yes", "--ignore-threshold", "--password", "test", "--source-password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     // Should fail when conflicts cannot be resolved
     assert!(!output.status.success());
@@ -725,10 +684,7 @@ fn test_temp_file_cleanup_on_failure() {
 /// Test that invalid strategy combinations are rejected
 #[test]
 fn test_mutually_exclusive_strategies() {
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--prefer-destination", "--prefer-source", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--prefer-destination", "--prefer-source", "--dry-run", "--no-password", "dummy1.kdbx", "dummy2.kdbx"]);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -785,11 +741,8 @@ fn test_keep_both_preserves_both_entries() {
     let _source_count = count_entries(&source_db.root);
 
     // Run merge with --keep-both and --ignore-threshold to ensure conflicts are detected
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--keep-both", "--ignore-threshold", "-s", "-y", "--password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--keep-both", "--ignore-threshold", "-s", "-y", "--password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -865,11 +818,8 @@ fn test_prefer_destination_preserves_destination_entry() {
 
     // Run merge with --prefer-destination and --ignore-threshold to ensure conflicts are detected
     // Use -s flag like the user's command
-    let output = Command::new("cargo")
-        .args(&["run", "--bin", "keepass-merge", "--", "--prefer-destination", "--ignore-threshold", "-s", "-y", "--password", "test",
-                &temp_dest_str, &temp_source_str])
-        .output()
-        .expect("Failed to execute command");
+    let output = run_keepass_merge(&["--prefer-destination", "--ignore-threshold", "-s", "-y", "--password", "test",
+            &temp_dest_str, &temp_source_str]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 

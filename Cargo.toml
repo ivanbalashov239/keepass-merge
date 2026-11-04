@@ -3,7 +3,7 @@ name = "keepass-merge"
 authors = ["louib <code@louib.net>"]
 
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 repository = "https://github.com/louib/keepass-merge/"
 description = "CLI tool to merge KDBX (keepass) databases"
