@@ -146,7 +146,7 @@ fn merge_single_source(args: &mut KeepassMerge, source_db_path: &str) -> Result<
     let destination_db_path = args.destination_db.clone();
     let source_db_path = source_db_path.to_string();
     let destination_path = std::path::Path::new(&destination_db_path);
-    let temp_path = destination_path.with_file_name(format!(".tmpkdbx.{}", destination_path.file_name().unwrap().to_string_lossy())).to_string_lossy().to_string();
+    let temp_path = temp_db_path(destination_path).to_string_lossy().to_string();
 
     // Helper function to clean up temp file
     let cleanup_temp_file = || {
@@ -1056,6 +1056,30 @@ fn get_yes_no_choice() -> bool {
     }
 }
 
+/// Build a unique temporary path for the destination database copy.
+///
+/// The name includes the process ID and a per-process counter so that
+/// concurrent keepass-merge invocations (for example, tests running in
+/// parallel) never share the same temporary file.
+fn temp_db_path(destination_path: &std::path::Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = destination_path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+
+    destination_path.with_file_name(format!(
+        ".tmpkdbx.{}.{}.{}",
+        std::process::id(),
+        counter,
+        file_name
+    ))
+}
+
 fn create_temp_db_copy(temp_path: &str, original_path: &str) -> Result<String, std::io::Error> {
     // Read the original file
     let mut original_file = File::open(original_path)?;
@@ -1318,12 +1342,13 @@ fn main() -> Result<std::process::ExitCode> {
     // Set up signal handler for graceful cleanup
     let destination_db_for_cleanup_clone = destination_db_for_cleanup.clone();
     ctrlc::set_handler(move || {
-        // Clean up any temp files that match the pattern
+        // Clean up any temp files that match the pattern for this process
         let destination_path = std::path::Path::new(&destination_db_for_cleanup_clone);
+        let temp_prefix = format!(".tmpkdbx.{}.", std::process::id());
         if let Ok(entries) = std::fs::read_dir(destination_path.parent().unwrap_or(std::path::Path::new("."))) {
             for entry in entries.flatten() {
                 if let Some(file_name) = entry.file_name().to_str() {
-                    if file_name.starts_with(".tmpkdbx.") && file_name.contains(&destination_path.file_name().unwrap().to_string_lossy().to_string()) {
+                    if file_name.starts_with(&temp_prefix) && file_name.contains(&destination_path.file_name().unwrap().to_string_lossy().to_string()) {
                         let _ = std::fs::remove_file(entry.path());
                         eprintln!("\nTemporary file {} cleaned up.", entry.path().display());
                     }

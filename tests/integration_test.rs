@@ -4,8 +4,50 @@ use keepass::db::{Entry, Times};
 use keepass::{Database, DatabaseKey};
 use keepass::db::Group;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
+
+/// A unique temporary directory for a single test.
+///
+/// Each test gets its own directory (process id + counter + timestamp), so
+/// parallel tests never share database files. The directory is removed when
+/// the guard is dropped.
+struct TestTempDir {
+    path: PathBuf,
+}
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "keepass-merge-test-{}-{}-{}-{}",
+            std::process::id(),
+            unique,
+            nanos,
+            label
+        ));
+        std::fs::create_dir_all(&path).expect("Failed to create temporary test directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Run the keepass-merge binary directly (avoids `cargo run` which breaks in sandboxed nix builds)
 fn run_keepass_merge(args: &[&str]) -> std::process::Output {
@@ -105,18 +147,23 @@ fn test_threshold_behavior_parametrized() {
 
     // Get the manifest directory to locate test files
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let dest_path = format!("{}/tests/resources/Passwords.kdbx", manifest_dir);
-    let source_path = format!("{}/tests/resources/Passwords.sync-conflict-20241216-230652-NCVDYTT.kdbx", manifest_dir);
+    let original_dest_path = format!("{}/tests/resources/Passwords.kdbx", manifest_dir);
+    let original_source_path = format!("{}/tests/resources/Passwords.sync-conflict-20241216-230652-NCVDYTT.kdbx", manifest_dir);
 
     // Skip test if test files don't exist
-    if !std::path::Path::new(&dest_path).exists() || !std::path::Path::new(&source_path).exists() {
+    if !std::path::Path::new(&original_dest_path).exists() || !std::path::Path::new(&original_source_path).exists() {
         println!("Skipping test: test database files not found");
         return;
     }
 
-    // Create a backup of the original destination file
-    let backup_path = format!("{}/tests/resources/Passwords.kdbx.backup", manifest_dir);
-    fs::copy(&dest_path, &backup_path).expect("Failed to create backup of test file");
+    // Work on private copies so this test never mutates the shared resources
+    let temp_dir = TestTempDir::new("threshold_behavior");
+    let dest_copy = temp_dir.path().join("Passwords.kdbx");
+    let source_copy = temp_dir.path().join("Passwords.sync-conflict-20241216-230652-NCVDYTT.kdbx");
+    fs::copy(&original_dest_path, &dest_copy).expect("Failed to copy destination test file");
+    fs::copy(&original_source_path, &source_copy).expect("Failed to copy source test file");
+    let dest_path = dest_copy.to_string_lossy().to_string();
+    let source_path = source_copy.to_string_lossy().to_string();
 
     // Test cases: (threshold_flag, should_succeed)
     // With the test data, conflicts are always resolved by timestamp, so normal thresholds succeed
@@ -130,8 +177,8 @@ fn test_threshold_behavior_parametrized() {
     ];
 
     for (threshold_flag, should_succeed) in test_cases {
-        // Restore original destination file from backup
-        fs::copy(&backup_path, &dest_path).expect("Failed to restore test file from backup");
+        // Restore the original destination file before each case
+        fs::copy(&original_dest_path, &dest_path).expect("Failed to restore test file");
 
         let output = if threshold_flag == "ignore-threshold" {
             run_keepass_merge(&["-s", "-y", "--password", "test", "--source-password", "test",
@@ -166,9 +213,6 @@ fn test_threshold_behavior_parametrized() {
                    "Should indicate conflicts need manual resolution with {}", threshold_flag);
         }
     }
-
-    // Clean up backup file
-    let _ = fs::remove_file(&backup_path);
 }
 
 /// Test merging real KeePass databases with conflicts
@@ -188,10 +232,11 @@ fn test_merge_with_conflicts() {
         return;
     }
 
-    // Copy test files to temp directory to avoid read-only issues
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_source.kdbx");
+    // Copy test files to a private temp directory to avoid read-only and
+    // cross-test issues
+    let temp_dir = TestTempDir::new("merge_with_conflicts");
+    let temp_dest = temp_dir.path().join("keepass_test_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -247,10 +292,11 @@ fn test_verbose_merge_output() {
         return;
     }
 
-    // Copy test files to temp directory to avoid read-only issues
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_source.kdbx");
+    // Copy test files to a private temp directory to avoid read-only and
+    // cross-test issues
+    let temp_dir = TestTempDir::new("verbose_merge_output");
+    let temp_dest = temp_dir.path().join("keepass_test_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -291,10 +337,11 @@ fn test_debug_merge_output() {
         return;
     }
 
-    // Copy test files to temp directory to avoid read-only issues
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_source.kdbx");
+    // Copy test files to a private temp directory to avoid read-only and
+    // cross-test issues
+    let temp_dir = TestTempDir::new("debug_merge_output");
+    let temp_dest = temp_dir.path().join("keepass_test_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -324,9 +371,9 @@ fn test_merge_modifies_database() {
     // Get the manifest directory to locate test files
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
 
-    // Create a temporary copy of the destination database in temp directory
-    let temp_dir = env::temp_dir();
-    let temp_db_path = temp_dir.join("keepass_merge_test_temp_db.kdbx");
+    // Create a temporary copy of the destination database in a private temp directory
+    let temp_dir = TestTempDir::new("merge_modifies_database");
+    let temp_db_path = temp_dir.path().join("keepass_merge_test_temp_db.kdbx");
     let temp_db_path_str = temp_db_path.to_string_lossy().to_string();
     let original_db_path = format!("{}/tests/resources/Passwords.kdbx", manifest_dir);
     let conflict_db_path = format!("{}/tests/resources/Passwords.sync-conflict-20241216-230652-NCVDYTT.kdbx", manifest_dir);
@@ -394,10 +441,11 @@ fn test_merge_multiple_sources_with_duplicates() {
         return;
     }
 
-    // Copy test files to temp directory to avoid read-only issues
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_multi_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_multi_source.kdbx");
+    // Copy test files to a private temp directory to avoid read-only and
+    // cross-test issues
+    let temp_dir = TestTempDir::new("merge_multiple_sources");
+    let temp_dest = temp_dir.path().join("keepass_test_multi_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_multi_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -448,10 +496,10 @@ fn test_stdin_password_consumption() {
         return;
     }
 
-    // Copy test files to temp directory
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_stdin_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_stdin_source.kdbx");
+    // Copy test files to a private temp directory
+    let temp_dir = TestTempDir::new("stdin_password");
+    let temp_dest = temp_dir.path().join("keepass_test_stdin_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_stdin_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -490,10 +538,10 @@ fn test_dry_run_fails_with_unresolved_conflicts() {
         return;
     }
 
-    // Copy test files to temp directory
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_dry_fail_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_dry_fail_source.kdbx");
+    // Copy test files to a private temp directory
+    let temp_dir = TestTempDir::new("dry_run_unresolved_conflicts");
+    let temp_dest = temp_dir.path().join("keepass_test_dry_fail_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_dry_fail_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -545,10 +593,10 @@ fn test_force_mode_allows_unresolved_conflicts() {
         return;
     }
 
-    // Copy test files to temp directory
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_force_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_force_source.kdbx");
+    // Copy test files to a private temp directory
+    let temp_dir = TestTempDir::new("force_unresolved_conflicts");
+    let temp_dest = temp_dir.path().join("keepass_test_force_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_force_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -599,10 +647,10 @@ fn test_conflict_resolution_strategies() {
     ];
 
     for (flag, strategy_name) in strategies {
-        // Copy test files for each strategy test
-        let temp_dir = env::temp_dir();
-        let temp_dest = temp_dir.join(format!("keepass_test_{}_dest.kdbx", strategy_name));
-        let temp_source = temp_dir.join(format!("keepass_test_{}_source.kdbx", strategy_name));
+        // Copy test files for each strategy test into a private temp directory
+        let temp_dir = TestTempDir::new(&format!("conflict_strategy_{}", strategy_name));
+        let temp_dest = temp_dir.path().join(format!("keepass_test_{}_dest.kdbx", strategy_name));
+        let temp_source = temp_dir.path().join(format!("keepass_test_{}_source.kdbx", strategy_name));
         let temp_dest_str = temp_dest.to_string_lossy().to_string();
         let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -644,24 +692,15 @@ fn test_temp_file_cleanup_on_failure() {
         return;
     }
 
-    // Copy test files to temp directory
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_cleanup_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_cleanup_source.kdbx");
+    // Copy test files to a private temp directory
+    let temp_dir = TestTempDir::new("temp_file_cleanup");
+    let temp_dest = temp_dir.path().join("keepass_test_cleanup_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_cleanup_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
     fs::copy(&dest_path, &temp_dest).expect("Failed to copy dest file");
     fs::copy(&source_path, &temp_source).expect("Failed to copy source file");
-
-    // Check for temp files before running command
-    let temp_file_pattern = format!(".tmpkdbx.{}", temp_dest.file_name().unwrap().to_string_lossy());
-    let temp_file_path = temp_dir.join(&temp_file_pattern);
-
-    // Ensure no temp file exists initially
-    if temp_file_path.exists() {
-        fs::remove_file(&temp_file_path).expect("Failed to remove existing temp file");
-    }
 
     // Run command that detects conflicts (treated as warning, not failure)
     let output = run_keepass_merge(&["--dry-run", "--yes", "--ignore-threshold", "--password", "test", "--source-password", "test",
@@ -670,11 +709,15 @@ fn test_temp_file_cleanup_on_failure() {
     // Should fail when conflicts cannot be resolved
     assert!(!output.status.success());
 
-    // Temp file should not exist after completion (either cleaned up or renamed)
-    // The temp file pattern is ".tmpkdbx.{original_filename}"
-    let temp_file_pattern = format!(".tmpkdbx.{}", temp_dest.file_name().unwrap().to_string_lossy());
-    let temp_file_path = temp_dest.parent().unwrap().join(&temp_file_pattern);
-    assert!(!temp_file_path.exists(), "Temp file should be cleaned up after processing");
+    // No temporary copy of the destination database should be left behind
+    // after completion (either cleaned up or renamed).
+    let leftover_temp_files: Vec<_> = fs::read_dir(temp_dir.path())
+        .expect("Failed to read temp directory")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmpkdbx."))
+        .map(|entry| entry.path())
+        .collect();
+    assert!(leftover_temp_files.is_empty(), "Temp files should be cleaned up after processing: {:?}", leftover_temp_files);
 
     // Clean up test files
     let _ = fs::remove_file(&temp_dest);
@@ -718,10 +761,10 @@ fn test_keep_both_preserves_both_entries() {
         return;
     }
 
-    // Copy test files to temp directory to avoid modifying originals
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_keep_both_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_keep_both_source.kdbx");
+    // Copy test files to a private temp directory to avoid modifying originals
+    let temp_dir = TestTempDir::new("keep_both");
+    let temp_dest = temp_dir.path().join("keepass_test_keep_both_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_keep_both_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
@@ -800,10 +843,10 @@ fn test_prefer_destination_preserves_destination_entry() {
         return;
     }
 
-    // Copy test files to temp directory to avoid modifying originals
-    let temp_dir = env::temp_dir();
-    let temp_dest = temp_dir.join("keepass_test_prefer_dest_dest.kdbx");
-    let temp_source = temp_dir.join("keepass_test_prefer_dest_source.kdbx");
+    // Copy test files to a private temp directory to avoid modifying originals
+    let temp_dir = TestTempDir::new("prefer_destination");
+    let temp_dest = temp_dir.path().join("keepass_test_prefer_dest_dest.kdbx");
+    let temp_source = temp_dir.path().join("keepass_test_prefer_dest_source.kdbx");
     let temp_dest_str = temp_dest.to_string_lossy().to_string();
     let temp_source_str = temp_source.to_string_lossy().to_string();
 
