@@ -103,16 +103,30 @@ in
             User = cfg.user;
             ExecStart =
               let
+                # inotifywait reports directories with a trailing slash
+                # (e.g. "/data/passwords/"), so strip any trailing slash
+                # from configured paths to compare like with like.
+                # Keep the root path "/" intact.
+                normalizePath = p:
+                  let
+                    s = toString p;
+                  in
+                  if s == "/" then s else removeSuffix "/" s;
                 monitorScript = pkgs.writeScript "keepass-monitor" ''
                   #!${pkgs.bash}/bin/bash
                   set -euo pipefail
                   echo "Starting KeePass conflict monitor for directories: ${lib.concatStringsSep " " (map (c: toString c.path) cfg.configs)}"
-                  ${pkgs.inotify-tools}/bin/inotifywait -m -r -e create ${lib.concatStringsSep " " (map (c: toString c.path) cfg.configs)} |
+                  ${pkgs.inotify-tools}/bin/inotifywait -m -r -e create ${lib.concatStringsSep " " (map (c: normalizePath c.path) cfg.configs)} |
                   while read -r dir action file; do
-                    echo "Detected new file: $dir/$file"
+                    # Strip the trailing slash inotifywait appends to $dir
+                    # (keeping "/" itself intact), then use the normalized
+                    # value for both the log line and the comparison below.
+                    monitored_dir="''${dir%/}"
+                    [ -n "$monitored_dir" ] || monitored_dir="/"
+                    echo "Detected new file: $monitored_dir/$file"
                     ${lib.concatStringsSep "\n" (map (c: ''
-                      if [ "$dir" = "${toString c.path}" ]; then
-                        systemctl start "keepass-merge-${c.name}" --no-block || echo "Failed to start merge service for $dir"
+                      if [ "$monitored_dir" = "${normalizePath c.path}" ]; then
+                        systemctl start "keepass-merge-${c.name}" --no-block || echo "Failed to start merge service for $monitored_dir"
                       fi
                     '') cfg.configs)}
                   done
