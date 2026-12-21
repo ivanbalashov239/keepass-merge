@@ -145,6 +145,57 @@
                 keepass-merge --help > /dev/null
                 touch $out
               '';
+            } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              # Regression test: inotifywait reports watched directories
+              # with a trailing slash ("/data/"), which must still match
+              # the configured path (with or without a trailing slash) for
+              # top-level events only. Feed canned inotifywait output into
+              # the generated monitor script with a stubbed systemctl.
+              monitor-trailing-slash =
+                let
+                  nixos = nixpkgs.lib.nixosSystem {
+                    inherit system;
+                    modules = [
+                      self.nixosModules.default
+                      {
+                        services.keepassMerge = {
+                          enable = true;
+                          configs = [
+                            { path = "/tmp/keepass-merge-monitor-test-a"; name = "a"; }
+                            { path = "/tmp/keepass-merge-monitor-test-b/"; name = "b"; }
+                          ];
+                        };
+                      }
+                    ];
+                  };
+                  monitorScript = nixos.config.systemd.services."keepass-merge-monitor".serviceConfig.ExecStart;
+                in
+                pkgs.runCommand "monitor-trailing-slash-test" { } ''
+                  mkdir stub
+                  printf '#!/bin/sh\necho "systemctl $@" >> %s/systemctl.log\n' "$PWD" > stub/systemctl
+                  chmod +x stub/systemctl
+                  cat > input.txt <<'EOF'
+                  /tmp/keepass-merge-monitor-test-a/ CREATE Passwords.kdbx
+                  /tmp/keepass-merge-monitor-test-a/sub/ CREATE nested.kdbx
+                  /tmp/keepass-merge-monitor-test-b/ CREATE other.kdbx
+                  /somewhere/else/ CREATE unrelated.kdbx
+                  EOF
+                  while IFS= read -r line; do
+                    case "$line" in
+                      *"/bin/inotifywait -m"*) echo "cat $PWD/input.txt |" ;;
+                      *) echo "$line" ;;
+                    esac
+                  done < ${monitorScript} > monitor-canned
+                  chmod +x monitor-canned
+                  PATH="$PWD/stub:$PATH" ./monitor-canned > output.log 2>&1
+                  cat output.log
+                  cat systemctl.log
+                  grep -q "start keepass-merge-a --no-block" systemctl.log
+                  grep -q "start keepass-merge-b --no-block" systemctl.log
+                  test "$(wc -l < systemctl.log)" = "2"
+                  ! grep -q "//Passwords.kdbx" output.log
+                  touch $out
+                '';
             };
           }
         )
